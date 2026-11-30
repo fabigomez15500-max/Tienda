@@ -66,9 +66,9 @@ TITULO = "Tienda"
 AUTOR = "by Fabi"
 DESCRIPCION = "Actualiza, instala y abre tus aplicaciones favoritas para ver TV."
 
-# En Pydroid 3 el instalador directo no funciona: la Tienda baja la app y abre Descargas.
-# (En una APK real se puede poner True.)
-INSTALAR_DIRECTO = False
+# True = al terminar la descarga abre directamente el instalador de Android.
+# (En Pydroid 3 no funciona; en la APK real sí.)
+INSTALAR_DIRECTO = True
 
 # Colores
 FONDO = (0.06, 0.07, 0.12, 1)
@@ -837,6 +837,7 @@ class Tarjeta(BoxLayout):
                           else "android.intent.action.INSTALL_PACKAGE")
                 resultado, detalle = instalar_apk(self.descargado, accion)
                 if resultado == "permiso":
+                    self.intentos -= 1  # este intento no cuenta: falta el permiso
                     self.mensaje("Activá \"Permitir desde esta fuente\", volvé a la Tienda y tocá Descargar de nuevo.", NARANJA)
                     return
         except Exception as e:
