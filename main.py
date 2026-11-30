@@ -10,11 +10,35 @@ import webbrowser
 from io import BytesIO
 from urllib.request import Request, urlopen
 
-# En Android hace falta indicar dónde están los certificados para abrir https
+# En Android hay que indicarle a Python dónde están los certificados para abrir https
+import ssl
+
+SSL_INFO = []
+
+
+def _crear_contexto_ssl():
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+        SSL_INFO.append("certifi")
+    except Exception:
+        pass
+    for ruta in ("/apex/com.android.conscrypt/cacerts",
+                 "/system/etc/security/cacerts"):
+        try:
+            if os.path.isdir(ruta):
+                ctx.load_verify_locations(capath=ruta)
+                SSL_INFO.append("sistema")
+                break
+        except Exception:
+            pass
+    return ctx
+
+
 try:
-    import certifi
-    os.environ["SSL_CERT_FILE"] = certifi.where()
-    os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
+    _CTX_SSL = _crear_contexto_ssl()
+    ssl._create_default_https_context = lambda *a, **k: _CTX_SSL
 except Exception:
     pass
 
@@ -936,7 +960,7 @@ class ApkLinks(App):
         try:
             apks, fondo = descargar_lista()
         except Exception as e:
-            detalle = type(e).__name__ + ": " + str(e)[:90]
+            detalle = type(e).__name__ + ": " + str(e)[:90] + " [" + ",".join(SSL_INFO) + "]"
             Clock.schedule_once(lambda dt: self.aviso(
                 "No se pudo cargar la lista.\nRevisá tu conexión.\n(" + detalle + ")"))
             return
