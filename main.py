@@ -10,10 +10,11 @@ import webbrowser
 from io import BytesIO
 from urllib.request import Request, urlopen
 
-# En la APK hacen falta los certificados para abrir páginas https
+# En Android hace falta indicar dónde están los certificados para abrir https
 try:
     import certifi
-    os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+    os.environ["SSL_CERT_FILE"] = certifi.where()
+    os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 except Exception:
     pass
 
@@ -43,7 +44,7 @@ DESCRIPCION = "Actualiza, instala y abre tus aplicaciones favoritas para ver TV.
 
 # En Pydroid 3 el instalador directo no funciona: la Tienda baja la app y abre Descargas.
 # (En una APK real se puede poner True.)
-INSTALAR_DIRECTO = True
+INSTALAR_DIRECTO = False
 
 # Colores
 FONDO = (0.06, 0.07, 0.12, 1)
@@ -133,20 +134,6 @@ def actividad_android():
         except Exception:
             pass
     return None
-
-
-def abrir_url(url):
-    """Abre un enlace en el navegador del celular."""
-    try:
-        from jnius import autoclass
-        actividad = actividad_android()
-        Intent = autoclass("android.content.Intent")
-        Uri = autoclass("android.net.Uri")
-        intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        actividad.startActivity(intent)
-    except Exception:
-        webbrowser.open(url)
 
 
 def abrir_instalada(valor):
@@ -795,7 +782,7 @@ class Tarjeta(BoxLayout):
         """Si no se puede bajar adentro, se abre el enlace en el navegador (como antes)."""
         self._quitar_barra()
         self.descargando = False
-        abrir_url(self.url)
+        webbrowser.open(self.url)
         self.vistas[self.nombre] = self.version
         self.guardar()
         self.refrescar()
@@ -948,9 +935,10 @@ class ApkLinks(App):
     def cargar(self):
         try:
             apks, fondo = descargar_lista()
-        except Exception:
+        except Exception as e:
+            detalle = type(e).__name__ + ": " + str(e)[:90]
             Clock.schedule_once(lambda dt: self.aviso(
-                "No se pudo cargar la lista.\nRevisá tu conexión."))
+                "No se pudo cargar la lista.\nRevisá tu conexión.\n(" + detalle + ")"))
             return
         Clock.schedule_once(lambda dt: self.fondo.cargar(fondo))
         Clock.schedule_once(lambda dt: self.rellenar(apks))
