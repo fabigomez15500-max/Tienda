@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+import uuid
 import webbrowser
 from datetime import date, datetime, timezone
 from io import BytesIO
@@ -46,6 +47,7 @@ except Exception:
 
 from kivy.app import App
 from kivy.clock import Clock
+from kivy.core.clipboard import Clipboard
 from kivy.core.image import Image as CoreImage
 from kivy.core.window import Window
 from kivy.graphics import Color, Ellipse, Rectangle, RoundedRectangle
@@ -65,7 +67,9 @@ from kivy.uix.widget import Widget
 URL_LISTA = "https://gist.githubusercontent.com/fabigomez15500-max/9643efa21290bc24dcea552ecd0c7846/raw/apks.txt"
 
 # Archivo de texto en la web con los usuarios. Una línea por usuario:
-# usuario | clave_cifrada | fecha de alta (AAAA-MM-DD) | días (opcional)
+# usuario | clave_cifrada | fecha de alta (AAAA-MM-DD) | días | ID del equipo
+# (ID del equipo: el que muestra la app en el login; * = cualquier equipo;
+#  para dos equipos, dos IDs separados por coma)
 # (la clave cifrada se genera con generar_usuario.py, nunca va la clave real)
 URL_USUARIOS = "https://gist.githubusercontent.com/fabigomez15500-max/7d670deb389cc13769065a6928288548/raw"
 
@@ -873,6 +877,41 @@ def hash_clave(usuario, clave):
     return hashlib.pbkdf2_hmac("sha256", clave.encode("utf-8"), sal, 100000).hex()
 
 
+_ID_EQUIPO = []
+
+
+def id_equipo(carpeta):
+    """Código corto que identifica este celular (ANDROID_ID cifrado)."""
+    if _ID_EQUIPO:
+        return _ID_EQUIPO[0]
+    crudo = ""
+    try:
+        from jnius import autoclass
+        act = actividad_android()
+        Secure = autoclass("android.provider.Settings$Secure")
+        crudo = Secure.getString(act.getContentResolver(), Secure.ANDROID_ID) or ""
+    except Exception:
+        pass
+    if not crudo:
+        # Fuera de Android: un código al azar que se guarda en el equipo
+        try:
+            ruta = os.path.join(carpeta, "equipo.txt")
+            if os.path.exists(ruta):
+                with open(ruta, encoding="utf-8") as f:
+                    crudo = f.read().strip()
+            if not crudo:
+                crudo = uuid.uuid4().hex
+                os.makedirs(carpeta, exist_ok=True)
+                with open(ruta, "w", encoding="utf-8") as f:
+                    f.write(crudo)
+        except Exception:
+            crudo = uuid.uuid4().hex  # no coincide con nada: no entra
+    _ID_EQUIPO.append(
+        hashlib.sha256(("tienda-equipo:" + crudo).encode("utf-8"))
+        .hexdigest()[:10].upper())
+    return _ID_EQUIPO[0]
+
+
 def hoy_utc():
     return datetime.now(timezone.utc).date()
 
@@ -885,8 +924,8 @@ def a_fecha(texto):
 
 
 def parsear_usuarios(texto):
-    """usuario | clave_cifrada | fecha de alta AAAA-MM-DD | días (opcional)
-    Devuelve {usuario: (clave_cifrada, fecha_alta o None, días)}."""
+    """usuario | clave_cifrada | fecha de alta AAAA-MM-DD | días | equipos
+    Devuelve {usuario: (clave_cifrada, fecha_alta o None, días, {equipos})}."""
     usuarios = {}
     for linea_ in texto.splitlines():
         linea_ = linea_.strip()
@@ -902,7 +941,10 @@ def parsear_usuarios(texto):
         dias = DIAS_ACCESO
         if len(partes) >= 4 and partes[3].isdigit():
             dias = int(partes[3])
-        usuarios[partes[0].lower()] = (partes[1].lower(), creado, dias)
+        equipos = set()
+        if len(partes) >= 5 and partes[4]:
+            equipos = {x for x in partes[4].upper().replace(" ", "").split(",") if x}
+        usuarios[partes[0].lower()] = (partes[1].lower(), creado, dias, equipos)
     return usuarios
 
 
@@ -930,9 +972,10 @@ def descargar_usuarios():
 
 
 class PantallaLogin(FloatLayout):
-    def __init__(self, al_entrar, usuario="", aviso="", **kw):
+    def __init__(self, al_entrar, usuario="", aviso="", equipo="", **kw):
         super().__init__(**kw)
         self.al_entrar = al_entrar
+        self.equipo = equipo
         self.ocupado = False
 
         with self.canvas.before:
@@ -941,7 +984,7 @@ class PantallaLogin(FloatLayout):
         self.bind(pos=self._act, size=self._act)
 
         caja = BoxLayout(orientation="vertical", spacing=dp(12),
-                         size_hint=(0.86, None), height=dp(350),
+                         size_hint=(0.86, None), height=dp(392),
                          pos_hint={"center_x": 0.5, "center_y": 0.62})
 
         titulo = Label(text=TITULO, font_size=sp(34), bold=True, color=BLANCO,
@@ -961,7 +1004,7 @@ class PantallaLogin(FloatLayout):
 
         self.msg = Label(text=aviso, font_size=sp(14), color=ROJO if aviso else GRIS,
                          halign="center", valign="middle",
-                         size_hint_y=None, height=dp(44))
+                         size_hint_y=None, height=dp(52))
         self.msg.bind(size=lambda w, v: setattr(w, "text_size", v))
         caja.add_widget(self.msg)
 
@@ -969,10 +1012,26 @@ class PantallaLogin(FloatLayout):
                                   height=dp(50))
         self.boton.bind(on_release=self.entrar)
         caja.add_widget(self.boton)
+
+        self.id_txt = "ID de este equipo: " + equipo
+        self.id_boton = BotonRedondo((1, 1, 1, 0.08), text=self.id_txt,
+                                     size_hint_y=None, height=dp(38))
+        self.id_boton.font_size = sp(13)
+        self.id_boton.bind(on_release=self.copiar_id)
+        caja.add_widget(self.id_boton)
         self.add_widget(caja)
 
     def _act(self, *_):
         self._fondo.pos, self._fondo.size = self.pos, self.size
+
+    def copiar_id(self, *_):
+        try:
+            Clipboard.copy(self.equipo)
+            self.id_boton.text = "ID copiado"
+        except Exception:
+            self.id_boton.text = "No se pudo copiar"
+        Clock.schedule_once(
+            lambda dt: setattr(self.id_boton, "text", self.id_txt), 2)
 
     def _campo(self, pista, clave):
         return TextInput(hint_text=pista, password=clave, multiline=False,
@@ -1012,6 +1071,13 @@ class PantallaLogin(FloatLayout):
         if not datos or datos[0] != h:
             Clock.schedule_once(lambda dt: self._fin(
                 False, "Usuario o contraseña incorrectos"))
+            return
+        equipos = datos[3]
+        if "*" not in equipos and self.equipo not in equipos:
+            motivo = ("Esta cuenta es de otro equipo." if equipos
+                      else "Equipo no registrado.")
+            Clock.schedule_once(lambda dt: self._fin(
+                False, motivo + " Pasale el ID de abajo al administrador."))
             return
         creado, dias = datos[1], datos[2]
         rest = dias_restantes(creado, dias, hoy)
@@ -1062,6 +1128,7 @@ class ApkLinks(App):
         self.login = None
 
         self.dias_libres = None
+        self.equipo = id_equipo(self.user_data_dir)
         sesion = self.cargar_sesion()
         if sesion:
             rest = self.estado_sesion(sesion)
@@ -1197,7 +1264,7 @@ class ApkLinks(App):
             self.raiz.remove_widget(self.contenido)
         if self.login is not None and self.login.parent is not None:
             self.raiz.remove_widget(self.login)
-        self.login = PantallaLogin(self.login_ok, usuario, aviso)
+        self.login = PantallaLogin(self.login_ok, usuario, aviso, self.equipo)
         self.raiz.add_widget(self.login)
 
     def login_ok(self, usuario, h, info):
@@ -1230,6 +1297,10 @@ class ApkLinks(App):
         if not datos or datos[0] != sesion["hash"]:
             Clock.schedule_once(lambda dt: self.expulsar(
                 sesion["usuario"], "Tu acceso cambió. Volvé a entrar."))
+            return
+        if "*" not in datos[3] and self.equipo not in datos[3]:
+            Clock.schedule_once(lambda dt: self.expulsar(
+                sesion["usuario"], "Este equipo ya no está registrado para tu usuario."))
             return
         creado, dias = datos[1], datos[2]
         rest = dias_restantes(creado, dias, hoy)
