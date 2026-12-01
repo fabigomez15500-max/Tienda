@@ -1,5 +1,6 @@
 import base64
 import colorsys
+import hashlib
 import html
 import json
 import os
@@ -7,6 +8,7 @@ import re
 import threading
 import time
 import webbrowser
+from datetime import date, datetime, timezone
 from io import BytesIO
 from urllib.request import Request, urlopen
 
@@ -54,12 +56,21 @@ from kivy.uix.button import Button
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
+from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
 
 # Archivo de texto en la web. Una APK por línea:
 # Nombre | dirección | versión | descripción | paquete (o paquete/pantalla) | icono
 # Opcional, en cualquier línea:  @fondo | dirección de una imagen
 URL_LISTA = "https://gist.githubusercontent.com/fabigomez15500-max/9643efa21290bc24dcea552ecd0c7846/raw/apks.txt"
+
+# Archivo de texto en la web con los usuarios. Una línea por usuario:
+# usuario | clave_cifrada | fecha de alta (AAAA-MM-DD) | días (opcional)
+# (la clave cifrada se genera con generar_usuario.py, nunca va la clave real)
+URL_USUARIOS = "https://gist.githubusercontent.com/fabigomez15500-max/7d670deb389cc13769065a6928288548/raw"
+
+# Días de acceso desde la fecha de alta del usuario (se puede cambiar por usuario)
+DIAS_ACCESO = 30
 
 # Título que se muestra arriba
 TITULO = "Tienda"
@@ -854,12 +865,181 @@ class Tarjeta(BoxLayout):
             self.mensaje("Se abrió el instalador (forma %s) %s. Tocá Instalar." % (forma, detalle), VERDE)
 
 
+# ---------- Login ----------
+
+def hash_clave(usuario, clave):
+    """Clave cifrada (PBKDF2). El usuario hace de 'sal'."""
+    sal = ("tienda:" + usuario.strip().lower()).encode("utf-8")
+    return hashlib.pbkdf2_hmac("sha256", clave.encode("utf-8"), sal, 100000).hex()
+
+
+def hoy_utc():
+    return datetime.now(timezone.utc).date()
+
+
+def a_fecha(texto):
+    try:
+        return date.fromisoformat(str(texto).strip())
+    except Exception:
+        return None
+
+
+def parsear_usuarios(texto):
+    """usuario | clave_cifrada | fecha de alta AAAA-MM-DD | días (opcional)
+    Devuelve {usuario: (clave_cifrada, fecha_alta o None, días)}."""
+    usuarios = {}
+    for linea_ in texto.splitlines():
+        linea_ = linea_.strip()
+        if not linea_ or linea_.startswith("#"):
+            continue
+        partes = [x.strip() for x in linea_.split("|")]
+        if len(partes) < 2 or not partes[0] or not partes[1]:
+            continue
+        creado = None
+        if len(partes) >= 3 and partes[2]:
+            # fecha mal escrita = vencido (es más seguro que dejarlo entrar)
+            creado = a_fecha(partes[2]) or date(2000, 1, 1)
+        dias = DIAS_ACCESO
+        if len(partes) >= 4 and partes[3].isdigit():
+            dias = int(partes[3])
+        usuarios[partes[0].lower()] = (partes[1].lower(), creado, dias)
+    return usuarios
+
+
+def dias_restantes(creado, dias, hoy):
+    """None = sin vencimiento. 0 o menos = vencido."""
+    if creado is None:
+        return None
+    return min(dias, dias - (hoy - creado).days)
+
+
+def fecha_servidor(cabeceras):
+    try:
+        from email.utils import parsedate_to_datetime
+        return parsedate_to_datetime(cabeceras["Date"]).astimezone(timezone.utc).date()
+    except Exception:
+        return None
+
+
+def descargar_usuarios():
+    """Devuelve (usuarios, hoy). 'hoy' sale del reloj de GitHub, no del celular."""
+    with urlopen(URL_USUARIOS + "?t=" + str(int(time.time())), timeout=10) as r:
+        texto = r.read().decode("utf-8-sig")
+        hoy = fecha_servidor(r.headers)
+    return parsear_usuarios(texto), (hoy or hoy_utc())
+
+
+class PantallaLogin(FloatLayout):
+    def __init__(self, al_entrar, usuario="", aviso="", **kw):
+        super().__init__(**kw)
+        self.al_entrar = al_entrar
+        self.ocupado = False
+
+        with self.canvas.before:
+            Color(*FONDO)
+            self._fondo = Rectangle(pos=self.pos, size=self.size)
+        self.bind(pos=self._act, size=self._act)
+
+        caja = BoxLayout(orientation="vertical", spacing=dp(12),
+                         size_hint=(0.86, None), height=dp(350),
+                         pos_hint={"center_x": 0.5, "center_y": 0.62})
+
+        titulo = Label(text=TITULO, font_size=sp(34), bold=True, color=BLANCO,
+                       size_hint_y=None, height=dp(52))
+        autor = Label(text=AUTOR, font_size=sp(15), color=CLARO,
+                      size_hint_y=None, height=dp(24))
+        caja.add_widget(titulo)
+        caja.add_widget(autor)
+
+        self.usuario = self._campo("Usuario", False)
+        self.usuario.text = usuario
+        self.clave = self._campo("Contraseña", True)
+        self.usuario.bind(on_text_validate=lambda *_: setattr(self.clave, "focus", True))
+        self.clave.bind(on_text_validate=self.entrar)
+        caja.add_widget(self.usuario)
+        caja.add_widget(self.clave)
+
+        self.msg = Label(text=aviso, font_size=sp(14), color=ROJO if aviso else GRIS,
+                         halign="center", valign="middle",
+                         size_hint_y=None, height=dp(44))
+        self.msg.bind(size=lambda w, v: setattr(w, "text_size", v))
+        caja.add_widget(self.msg)
+
+        self.boton = BotonRedondo(AZUL, text="Entrar", size_hint_y=None,
+                                  height=dp(50))
+        self.boton.bind(on_release=self.entrar)
+        caja.add_widget(self.boton)
+        self.add_widget(caja)
+
+    def _act(self, *_):
+        self._fondo.pos, self._fondo.size = self.pos, self.size
+
+    def _campo(self, pista, clave):
+        return TextInput(hint_text=pista, password=clave, multiline=False,
+                         write_tab=False, size_hint_y=None, height=dp(48),
+                         font_size=sp(16), padding=[dp(14), dp(14), dp(14), dp(10)],
+                         background_normal="", background_active="",
+                         background_color=TARJETA, foreground_color=BLANCO,
+                         hint_text_color=GRIS, cursor_color=CLARO)
+
+    def mensaje(self, texto, color):
+        self.msg.text = texto
+        self.msg.color = color
+
+    def entrar(self, *_):
+        if self.ocupado:
+            return
+        usuario = self.usuario.text.strip().lower()
+        clave = self.clave.text
+        if not usuario or not clave:
+            self.mensaje("Escribí usuario y contraseña", ROJO)
+            return
+        self.ocupado = True
+        self.boton.disabled = True
+        self.mensaje("Verificando...", GRIS)
+        threading.Thread(target=self._verificar, args=(usuario, clave),
+                         daemon=True).start()
+
+    def _verificar(self, usuario, clave):
+        try:
+            usuarios, hoy = descargar_usuarios()
+        except Exception:
+            Clock.schedule_once(lambda dt: self._fin(
+                False, "No se pudo conectar. Revisá tu conexión."))
+            return
+        h = hash_clave(usuario, clave)
+        datos = usuarios.get(usuario)
+        if not datos or datos[0] != h:
+            Clock.schedule_once(lambda dt: self._fin(
+                False, "Usuario o contraseña incorrectos"))
+            return
+        creado, dias = datos[1], datos[2]
+        rest = dias_restantes(creado, dias, hoy)
+        if rest is not None and rest <= 0:
+            Clock.schedule_once(lambda dt: self._fin(
+                False, "Tu acceso venció. Pedí que te lo renueven."))
+            return
+        info = {"creado": creado.isoformat() if creado else "",
+                "dias": dias, "hoy": hoy.isoformat()}
+        Clock.schedule_once(lambda dt: self._fin(True, "", usuario, h, info))
+
+    def _fin(self, ok, texto, usuario="", h="", info=None):
+        self.ocupado = False
+        self.boton.disabled = False
+        if ok:
+            self.clave.text = ""
+            self.al_entrar(usuario, h, info)
+        else:
+            self.mensaje(texto, ROJO)
+
+
 # ---------- App ----------
 
 class ApkLinks(App):
     def build(self):
         self.title = TITULO
         Window.clearcolor = FONDO
+        Window.softinput_mode = "below_target"
         self.vistas = self.cargar_vistas()
         self.apks = []
 
@@ -874,11 +1054,29 @@ class ApkLinks(App):
         scroll.add_widget(self.lista)
         contenido.add_widget(scroll)
 
+        self.contenido = contenido
         self.fondo = Fondo()
-        raiz = FloatLayout()
-        raiz.add_widget(self.fondo)
-        raiz.add_widget(contenido)
-        return raiz
+        self.raiz = FloatLayout()
+        self.raiz.add_widget(self.fondo)
+        self.entro = False
+        self.login = None
+
+        self.dias_libres = None
+        sesion = self.cargar_sesion()
+        if sesion:
+            rest = self.estado_sesion(sesion)
+            if rest is not None and rest <= 0:
+                self.expulsar(sesion["usuario"],
+                              "Tu acceso venció. Pedí que te lo renueven.")
+            else:
+                # Ya había entrado antes: pasa directo y se revisa en segundo plano
+                self.dias_libres = rest
+                self.mostrar_tienda()
+                threading.Thread(target=self.revalidar, args=(sesion,),
+                                 daemon=True).start()
+        else:
+            self.mostrar_login()
+        return self.raiz
 
     def crear_cabecera(self):
         cab = BoxLayout(orientation="vertical", size_hint_y=None,
@@ -899,12 +1097,20 @@ class ApkLinks(App):
         arriba.add_widget(col)
 
         caja = AnchorLayout(anchor_x="right", anchor_y="top",
-                            size_hint_x=None, width=dp(120))
+                            size_hint_x=None, width=dp(192))
+        fila = BoxLayout(size_hint=(None, None), size=(dp(182), dp(40)),
+                         spacing=dp(8))
+        salir = BotonRedondo((1, 1, 1, 0.10), text="Salir",
+                             size_hint=(None, None), size=(dp(64), dp(40)))
+        salir.font_size = sp(14)
+        salir.bind(on_release=lambda *_: self.cerrar_sesion())
         boton = BotonRedondo((1, 1, 1, 0.16), text="Actualizar",
                              size_hint=(None, None), size=(dp(110), dp(40)))
         boton.font_size = sp(14)
         boton.bind(on_release=lambda *_: self.recargar())
-        caja.add_widget(boton)
+        fila.add_widget(salir)
+        fila.add_widget(boton)
+        caja.add_widget(fila)
         arriba.add_widget(caja)
         cab.add_widget(arriba)
 
@@ -916,7 +1122,8 @@ class ApkLinks(App):
         return cab
 
     def on_start(self):
-        self.recargar()
+        if self.entro:
+            self.recargar()
 
     def on_pause(self):
         return True
@@ -925,6 +1132,118 @@ class ApkLinks(App):
         for tarjeta in list(self.lista.children):
             if isinstance(tarjeta, Tarjeta):
                 tarjeta.al_volver()
+        sesion = self.cargar_sesion()
+        if sesion and self.entro:
+            rest = self.estado_sesion(sesion)
+            if rest is not None and rest <= 0:
+                self.expulsar(sesion["usuario"],
+                              "Tu acceso venció. Pedí que te lo renueven.")
+                return
+            threading.Thread(target=self.revalidar, args=(sesion,),
+                             daemon=True).start()
+
+    # ----- Sesión -----
+    def archivo_sesion(self):
+        return os.path.join(self.user_data_dir, "sesion.json")
+
+    def cargar_sesion(self):
+        try:
+            with open(self.archivo_sesion(), encoding="utf-8") as f:
+                d = json.load(f)
+            if d.get("usuario") and d.get("hash"):
+                return d
+        except Exception:
+            pass
+        return None
+
+    def guardar_sesion(self, usuario, h, info):
+        try:
+            os.makedirs(self.user_data_dir, exist_ok=True)
+            d = dict(info or {})
+            d["usuario"] = usuario
+            d["hash"] = h
+            with open(self.archivo_sesion(), "w", encoding="utf-8") as f:
+                json.dump(d, f)
+        except Exception:
+            pass
+
+    def estado_sesion(self, sesion):
+        """Días que le quedan según lo guardado (sin internet).
+        Usa la fecha más nueva que se conozca, así cambiar el reloj no sirve."""
+        hoy = max(hoy_utc(), a_fecha(sesion.get("hoy")) or date(2000, 1, 1))
+        creado = a_fecha(sesion.get("creado"))
+        try:
+            dias = int(sesion.get("dias", DIAS_ACCESO))
+        except Exception:
+            dias = DIAS_ACCESO
+        return dias_restantes(creado, dias, hoy)
+
+    def borrar_sesion(self):
+        try:
+            os.remove(self.archivo_sesion())
+        except Exception:
+            pass
+
+    def mostrar_tienda(self):
+        if self.login is not None and self.login.parent is not None:
+            self.raiz.remove_widget(self.login)
+        if self.contenido.parent is None:
+            self.raiz.add_widget(self.contenido)
+        self.entro = True
+
+    def mostrar_login(self, usuario="", aviso=""):
+        self.entro = False
+        if self.contenido.parent is not None:
+            self.raiz.remove_widget(self.contenido)
+        if self.login is not None and self.login.parent is not None:
+            self.raiz.remove_widget(self.login)
+        self.login = PantallaLogin(self.login_ok, usuario, aviso)
+        self.raiz.add_widget(self.login)
+
+    def login_ok(self, usuario, h, info):
+        self.guardar_sesion(usuario, h, info)
+        self.dias_libres = dias_restantes(a_fecha(info["creado"]), info["dias"],
+                                          a_fecha(info["hoy"]))
+        self.mostrar_tienda()
+        self.recargar()
+
+    def cerrar_sesion(self):
+        self.borrar_sesion()
+        self.mostrar_login()
+
+    def expulsar(self, usuario, aviso):
+        self.borrar_sesion()
+        self.mostrar_login(usuario, aviso)
+
+    def poner_dias(self, rest):
+        self.dias_libres = rest
+        self.actualizar_resumen()
+
+    def revalidar(self, sesion):
+        """Si lo sacaron de la lista, le cambiaron la clave o se le acabaron
+        los días, vuelve al login."""
+        try:
+            usuarios, hoy = descargar_usuarios()
+        except Exception:
+            return  # sin conexión: vale lo guardado (ya revisado al abrir)
+        datos = usuarios.get(sesion["usuario"])
+        if not datos or datos[0] != sesion["hash"]:
+            Clock.schedule_once(lambda dt: self.expulsar(
+                sesion["usuario"], "Tu acceso cambió. Volvé a entrar."))
+            return
+        creado, dias = datos[1], datos[2]
+        rest = dias_restantes(creado, dias, hoy)
+        if rest is not None and rest <= 0:
+            Clock.schedule_once(lambda dt: self.expulsar(
+                sesion["usuario"], "Tu acceso venció. Pedí que te lo renueven."))
+            return
+        info = {"creado": creado.isoformat() if creado else "",
+                "dias": dias, "hoy": hoy.isoformat()}
+
+        def al_dia(dt):
+            self.guardar_sesion(sesion["usuario"], sesion["hash"], info)
+            self.poner_dias(rest)
+        Clock.schedule_once(al_dia)
 
     def recargar(self):
         self.vistas = self.cargar_vistas()
@@ -975,6 +1294,10 @@ class ApkLinks(App):
         texto = "%d app%s" % (n, "" if n == 1 else "s")
         if nov:
             texto += "  ·  %d novedad%s" % (nov, "" if nov == 1 else "es")
+        d = self.dias_libres
+        if d is not None:
+            texto += "  ·  Acceso: %d día%s" % (d, "" if d == 1 else "s")
+        self.resumen.color = NARANJA if (d is not None and d <= 5) else GRIS
         self.resumen.text = texto
 
     def rellenar(self, apks):
