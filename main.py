@@ -50,7 +50,7 @@ from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
 from kivy.core.image import Image as CoreImage
 from kivy.core.window import Window
-from kivy.graphics import Color, Ellipse, Rectangle, RoundedRectangle
+from kivy.graphics import Color, Ellipse, Line, Rectangle, RoundedRectangle
 from kivy.metrics import dp, sp
 from kivy.uix.anchorlayout import AnchorLayout
 from kivy.uix.boxlayout import BoxLayout
@@ -984,7 +984,8 @@ class PantallaLogin(FloatLayout):
         self.bind(pos=self._act, size=self._act)
 
         caja = BoxLayout(orientation="vertical", spacing=dp(12),
-                         size_hint=(0.86, None), height=dp(392),
+                         size_hint=(None, None), width=min(dp(440), Window.width * 0.86),
+                         height=dp(392),
                          pos_hint={"center_x": 0.5, "center_y": 0.62})
 
         titulo = Label(text=TITULO, font_size=sp(34), bold=True, color=BLANCO,
@@ -1020,6 +1021,7 @@ class PantallaLogin(FloatLayout):
         self.id_boton.bind(on_release=self.copiar_id)
         caja.add_widget(self.id_boton)
         self.add_widget(caja)
+        self.bind(width=lambda w, v: setattr(caja, "width", min(dp(440), v * 0.86)))
 
     def _act(self, *_):
         self._fondo.pos, self._fondo.size = self.pos, self.size
@@ -1099,6 +1101,144 @@ class PantallaLogin(FloatLayout):
             self.mensaje(texto, ROJO)
 
 
+# ---------- Control remoto (Android TV) ----------
+
+class ControlRemoto:
+    """Flechas para moverse, OK para tocar. El resaltado aparece recién cuando
+    se usa una tecla y se esconde al tocar la pantalla, así que en el celular
+    no se nota."""
+    FLECHAS = {273: (0, 1), 274: (0, -1), 275: (1, 0), 276: (-1, 0)}
+    TECLAS_OK = (13, 271, 1073741943)   # Enter, Enter del teclado numérico, Select
+    SCAN_OK = (40, 88, 119)
+
+    def __init__(self, app):
+        self.app = app
+        self.actual = None
+        self.visible = False
+        with Window.canvas.after:
+            self._color = Color(1, 1, 1, 0)
+            self._marco = Line(rounded_rectangle=(0, 0, 10, 10, dp(16)),
+                               width=dp(2.5))
+        Window.bind(on_key_down=self.tecla)
+        try:
+            Window.bind(on_touch_down=self.al_tocar)
+        except Exception:
+            pass
+        Clock.schedule_interval(self.dibujar, 1 / 30.0)
+
+    def al_tocar(self, *_):
+        self.visible = False
+        self._color.a = 0
+
+    def centro(self, w):
+        x, y = w.to_window(w.x, w.y)
+        return x + w.width / 2.0, y + w.height / 2.0
+
+    def candidatos(self):
+        res = []
+        for w in self.app.raiz.walk(restrict=True):
+            if (isinstance(w, (Button, TextInput)) and not w.disabled
+                    and w.width > 1 and w.height > 1 and w.get_root_window()):
+                res.append(w)
+        return res
+
+    def desprendido(self):
+        return self.actual is None or self.actual.get_root_window() is None
+
+    def tecla(self, ventana, key, scancode=None, codepoint=None, modifier=None, *a):
+        flecha = self.FLECHAS.get(key)
+        es_ok = key in self.TECLAS_OK or scancode in self.SCAN_OK
+        if not flecha and not es_ok:
+            return False
+        cands = self.candidatos()
+        if not cands:
+            return False
+        # ¿está escribiendo en un campo de texto?
+        for w in cands:
+            if isinstance(w, TextInput) and w.focus:
+                self.actual = w
+        if isinstance(self.actual, TextInput) and self.actual.focus:
+            if flecha and flecha[0] == 0:
+                self.actual.focus = False   # arriba/abajo: sale del campo
+            else:
+                return False                # izquierda/derecha/OK: lo maneja el campo
+        era_visible = self.visible
+        self.visible = True
+        if self.desprendido():
+            self.actual = min(cands, key=lambda w: (-self.centro(w)[1],
+                                                    self.centro(w)[0]))
+            self.ver(self.actual)
+            return True
+        if flecha:
+            self.mover(cands, *flecha)
+        elif era_visible:
+            self.activar()
+        return True
+
+    def mover(self, cands, dx, dy):
+        cx, cy = self.centro(self.actual)
+        mejor, mejor_p = None, None
+        for w in cands:
+            if w is self.actual:
+                continue
+            x, y = self.centro(w)
+            ax, ay = x - cx, y - cy
+            if dx:
+                avance, lateral = ax * dx, abs(ay)
+                # a los costados solo vale lo que está en la misma fila
+                if lateral > 0.75 * max(self.actual.height, w.height):
+                    continue
+            else:
+                avance, lateral = ay * dy, abs(ax)
+            if avance < dp(4):
+                continue
+            puntaje = avance + 2 * lateral
+            if mejor is None or puntaje < mejor_p:
+                mejor, mejor_p = w, puntaje
+        if mejor is not None:
+            self.actual = mejor
+            self.ver(mejor)
+
+    def ver(self, w):
+        """Desplaza la lista (si hace falta) para que se vea el elemento."""
+        sv = getattr(self.app, "scroll", None)
+        if sv is None:
+            return
+        dentro, tarjeta, p = False, None, w.parent
+        while p is not None:
+            if tarjeta is None and isinstance(p, Tarjeta):
+                tarjeta = p
+            if p is sv:
+                dentro = True
+                break
+            p = p.parent
+        if dentro:
+            try:
+                sv.scroll_to(tarjeta or w, padding=dp(20), animate=True)
+            except Exception:
+                pass
+
+    def activar(self):
+        w = self.actual
+        if w is None or w.get_root_window() is None or w.disabled:
+            return
+        if isinstance(w, TextInput):
+            w.focus = True
+        else:
+            w.trigger_action(0.1)
+
+    def dibujar(self, dt):
+        w = self.actual
+        if not self.visible or w is None or w.get_root_window() is None:
+            self._color.a = 0
+            return
+        x, y = w.to_window(w.x, w.y)
+        m = dp(3)
+        self._marco.rounded_rectangle = (x - m, y - m, w.width + 2 * m,
+                                         w.height + 2 * m, dp(16))
+        self._color.rgba = (1, 1, 1, 0.95)
+
+
 # ---------- App ----------
 
 class ApkLinks(App):
@@ -1119,10 +1259,17 @@ class ApkLinks(App):
         scroll = ScrollView(bar_width=dp(3))
         scroll.add_widget(self.lista)
         contenido.add_widget(scroll)
+        self.scroll = scroll
 
         self.contenido = contenido
+        # En pantallas grandes (TV, tablet) el contenido no se estira de más
+        contenido.size_hint_x = None
+        contenido.pos_hint = {"center_x": 0.5}
+        self._ancho_contenido()
+        Window.bind(width=self._ancho_contenido)
         self.fondo = Fondo()
         self.raiz = FloatLayout()
+        self.remoto = ControlRemoto(self)
         self.raiz.add_widget(self.fondo)
         self.entro = False
         self.login = None
@@ -1144,6 +1291,9 @@ class ApkLinks(App):
         else:
             self.mostrar_login()
         return self.raiz
+
+    def _ancho_contenido(self, *_):
+        self.contenido.width = min(Window.width, dp(600))
 
     def crear_cabecera(self):
         cab = BoxLayout(orientation="vertical", size_hint_y=None,
