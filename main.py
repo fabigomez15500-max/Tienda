@@ -76,6 +76,10 @@ URL_USUARIOS = "https://gist.githubusercontent.com/fabigomez15500-max/7d670deb38
 # Días de acceso desde la fecha de alta del usuario (se puede cambiar por usuario)
 DIAS_ACCESO = 30
 
+# Muestra abajo, en amarillo, la última tecla/botón que le llega a la app.
+# Sirve para probar el control remoto de la TV. Cuando ya ande, ponelo en False.
+DEPURAR_TV = True
+
 # Título que se muestra arriba
 TITULO = "Tienda"
 AUTOR = "by Fabi"
@@ -1106,7 +1110,8 @@ class PantallaLogin(FloatLayout):
 class ControlRemoto:
     """Flechas para moverse, OK para tocar. El resaltado aparece recién cuando
     se usa una tecla y se esconde al tocar la pantalla, así que en el celular
-    no se nota."""
+    no se nota. Escucha teclado y también "joystick" (algunos controles de TV
+    llegan por ahí)."""
     FLECHAS = {273: (0, 1), 274: (0, -1), 275: (1, 0), 276: (-1, 0)}
     TECLAS_OK = (13, 271, 1073741943)   # Enter, Enter del teclado numérico, Select
     SCAN_OK = (40, 88, 119)
@@ -1115,21 +1120,67 @@ class ControlRemoto:
         self.app = app
         self.actual = None
         self.visible = False
+        self.t = 0
+        self.etiqueta = None
         with Window.canvas.after:
             self._color = Color(1, 1, 1, 0)
             self._marco = Line(rounded_rectangle=(0, 0, 10, 10, dp(16)),
                                width=dp(2.5))
-        Window.bind(on_key_down=self.tecla)
-        try:
-            Window.bind(on_touch_down=self.al_tocar)
-        except Exception:
-            pass
+        for evento, fn in (("on_key_down", self.tecla),
+                           ("on_touch_down", self.al_tocar),
+                           ("on_joy_hat", self.al_hat),
+                           ("on_joy_button_down", self.al_boton),
+                           ("on_joy_axis", self.al_eje)):
+            try:
+                Window.bind(**{evento: fn})
+            except Exception:
+                pass
+        if DEPURAR_TV:
+            self.etiqueta = Label(
+                text="Control remoto: esperando una tecla...",
+                font_size=sp(14), color=(1, 1, 0.4, 1), size_hint=(None, None),
+                size=(dp(420), dp(26)), pos=(dp(8), dp(6)),
+                halign="left", valign="middle")
+            self.etiqueta.bind(size=lambda w, v: setattr(w, "text_size", v))
+            Clock.schedule_once(lambda dt: Window.add_widget(self.etiqueta), 0)
         Clock.schedule_interval(self.dibujar, 1 / 30.0)
+
+    def anotar(self, texto):
+        if self.etiqueta is not None:
+            self.etiqueta.text = texto
 
     def al_tocar(self, *_):
         self.visible = False
         self._color.a = 0
 
+    # ----- entradas -----
+    def tecla(self, ventana, key, scancode=None, codepoint=None, modifier=None, *a):
+        self.anotar("tecla %s (scan %s)" % (key, scancode))
+        flecha = self.FLECHAS.get(key)
+        es_ok = key in self.TECLAS_OK or scancode in self.SCAN_OK
+        if not flecha and not es_ok:
+            return False
+        return self.accion(flecha, es_ok)
+
+    def al_hat(self, ventana, stick, hat, valor, *a):
+        self.anotar("joystick cruz %s" % (valor,))
+        try:
+            x, y = valor
+        except Exception:
+            return
+        if x or y:
+            self.accion((x, y), False)
+
+    def al_boton(self, ventana, stick, boton, *a):
+        self.anotar("joystick boton %s" % boton)
+        if boton == 0:
+            self.accion(None, True)
+
+    def al_eje(self, ventana, stick, eje, valor, *a):
+        if abs(valor) > 20000:
+            self.anotar("joystick eje %s = %s" % (eje, valor))
+
+    # ----- movimiento -----
     def centro(self, w):
         x, y = w.to_window(w.x, w.y)
         return x + w.width / 2.0, y + w.height / 2.0
@@ -1145,11 +1196,11 @@ class ControlRemoto:
     def desprendido(self):
         return self.actual is None or self.actual.get_root_window() is None
 
-    def tecla(self, ventana, key, scancode=None, codepoint=None, modifier=None, *a):
-        flecha = self.FLECHAS.get(key)
-        es_ok = key in self.TECLAS_OK or scancode in self.SCAN_OK
-        if not flecha and not es_ok:
-            return False
+    def accion(self, flecha, es_ok):
+        ahora = time.time()
+        if ahora - self.t < 0.08:     # evita doble pulsación por dos caminos
+            return True
+        self.t = ahora
         cands = self.candidatos()
         if not cands:
             return False
