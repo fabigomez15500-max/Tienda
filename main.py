@@ -1115,6 +1115,8 @@ class ControlRemoto:
     FLECHAS = {273: (0, 1), 274: (0, -1), 275: (1, 0), 276: (-1, 0)}
     TECLAS_OK = (13, 271, 1073741943)   # Enter, Enter del teclado numérico, Select
     SCAN_OK = (40, 88, 119)
+    # Botones de "joystick" (así llegan las flechas de muchos controles de TV)
+    BOTONES = {11: (0, 1), 12: (0, -1), 13: (-1, 0), 14: (1, 0)}
 
     def __init__(self, app):
         self.app = app
@@ -1169,12 +1171,14 @@ class ControlRemoto:
         except Exception:
             return
         if x or y:
-            self.accion((x, y), False)
+            self.accion((x, y), False, joy=True)
 
     def al_boton(self, ventana, stick, boton, *a):
         self.anotar("joystick boton %s" % boton)
-        if boton == 0:
-            self.accion(None, True)
+        if boton in self.BOTONES:
+            self.accion(self.BOTONES[boton], False, joy=True)
+        elif boton == 0:
+            self.accion(None, True, joy=True)
 
     def al_eje(self, ventana, stick, eje, valor, *a):
         if abs(valor) > 20000:
@@ -1196,7 +1200,7 @@ class ControlRemoto:
     def desprendido(self):
         return self.actual is None or self.actual.get_root_window() is None
 
-    def accion(self, flecha, es_ok):
+    def accion(self, flecha, es_ok, joy=False):
         ahora = time.time()
         if ahora - self.t < 0.08:     # evita doble pulsación por dos caminos
             return True
@@ -1211,6 +1215,10 @@ class ControlRemoto:
         if isinstance(self.actual, TextInput) and self.actual.focus:
             if flecha and flecha[0] == 0:
                 self.actual.focus = False   # arriba/abajo: sale del campo
+            elif joy:
+                if es_ok:                   # OK: confirma lo escrito
+                    self.actual.dispatch("on_text_validate")
+                return True
             else:
                 return False                # izquierda/derecha/OK: lo maneja el campo
         era_visible = self.visible
