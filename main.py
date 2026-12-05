@@ -1141,11 +1141,17 @@ class ControlRemoto:
         self.ultimo = "esperando una tecla..."
         self.dispositivos = ""
         self.t_texto = 0
+        self.vivo = 0
+        self.java_n = 0
+        self.java_ultima = ""
+        self.java_estado = "java: sin instalar"
+        self._escucha = None
+        self._sdl = None
         if DEPURAR_TV:
             self.etiqueta = Label(
                 text="", font_size=sp(12), color=(1, 1, 0.4, 1),
                 size_hint=(None, None),
-                size=(max(dp(200), min(dp(460), Window.width - dp(16))), dp(76)),
+                size=(max(dp(200), min(dp(460), Window.width - dp(16))), dp(100)),
                 pos=(dp(8), dp(6)), halign="left", valign="bottom")
             self.etiqueta.bind(size=lambda w, v: setattr(w, "text_size", v))
             Clock.schedule_once(lambda dt: Window.add_widget(self.etiqueta), 0)
@@ -1161,6 +1167,89 @@ class ControlRemoto:
                 except Exception:
                     pass
         Clock.schedule_interval(self.dibujar, 1 / 30.0)
+        Clock.schedule_interval(self.latido, 1)
+        Clock.schedule_once(lambda dt: self.instalar_java(), 1)
+
+    def latido(self, dt):
+        self.vivo += 1
+        self.refrescar(True)
+
+    # ----- teclas directo desde Android (para TV) -----
+    def instalar_java(self):
+        """Si es una TV, engancha las teclas directo en Android y le pide el
+        foco a la pantalla. Sirve cuando SDL no recibe las teclas del control."""
+        try:
+            from jnius import autoclass, cast, PythonJavaClass, java_method
+            from android.runnable import run_on_ui_thread
+        except Exception:
+            self.java_estado = "java: no disponible (no es Android)"
+            return
+        try:
+            PA = autoclass("org.kivy.android.PythonActivity")
+            pm = PA.mActivity.getPackageManager()
+            es_tv = (pm.hasSystemFeature("android.software.leanback")
+                     or pm.hasSystemFeature("android.hardware.type.television")
+                     or not pm.hasSystemFeature("android.hardware.touchscreen"))
+            if not es_tv:
+                self.java_estado = "java: no es TV (no se usa)"
+                return
+            ctrl = self
+
+            class Escucha(PythonJavaClass):
+                __javainterfaces__ = ["android/view/View$OnKeyListener"]
+                __javacontext__ = "app"
+
+                @java_method("(Landroid/view/View;ILandroid/view/KeyEvent;)Z")
+                def onKey(self, vista, codigo, evento):
+                    return ctrl.tecla_java(vista, codigo, evento)
+
+            self._escucha = Escucha()
+
+            @run_on_ui_thread
+            def poner():
+                try:
+                    capa = PA.getContentView()
+                    sup = None
+                    for i in range(capa.getChildCount()):
+                        v = capa.getChildAt(i)
+                        nombre = v.getClass().getName()
+                        if "SDLSurface" in nombre or "Surface" in nombre:
+                            sup = v
+                            self._sdl = cast(nombre, v)
+                            break
+                    if sup is None:
+                        self.java_estado = "java: no encontré la pantalla"
+                        return
+                    sup.setFocusable(True)
+                    sup.setFocusableInTouchMode(True)
+                    sup.requestFocus()
+                    sup.setOnKeyListener(self._escucha)
+                    self.java_estado = "java: listo (%s)" % nombre.split(".")[-1]
+                except Exception as e:
+                    self.java_estado = "java: error %s" % str(e)[:70]
+            poner()
+        except Exception as e:
+            self.java_estado = "java: error %s" % str(e)[:70]
+
+    def tecla_java(self, vista, codigo, evento):
+        """Corre en el hilo de Android: decide rápido y pasa el trabajo a Kivy."""
+        try:
+            self.java_n += 1
+            accion = evento.getAction()
+            self.java_ultima = "codigo %s acc %s" % (codigo, accion)
+            mapa = {19: (0, 1), 20: (0, -1), 21: (-1, 0), 22: (1, 0)}
+            es_ok = codigo in (23, 66, 160, 96)
+            if codigo in mapa or es_ok:
+                if accion == 0:
+                    flecha = mapa.get(codigo)
+                    Clock.schedule_once(
+                        lambda dt: self.accion(flecha, flecha is None, joy=True), 0)
+                return True
+            if self._sdl is not None:
+                return bool(self._sdl.onKey(vista, codigo, evento))
+        except Exception:
+            pass
+        return False
 
     # ----- depuración en pantalla -----
     def leer_dispositivos(self):
@@ -1200,8 +1289,10 @@ class ControlRemoto:
             n("on_joy_axis", "on_joy_ball", "on_joy_hat",
               "on_joy_button_down", "on_joy_button_up"),
             n("on_touch_down"), n("on_motion", "on_touch_move"))
-        self.etiqueta.text = "Entradas: %s\n%s\n%s" % (
-            self.dispositivos, self.ultimo, resumen)
+        foco = getattr(Window, "focus", "?")
+        self.etiqueta.text = "Entradas: %s\n%s\n%s\nvivo %ds | foco %s | java %d (%s)\n%s" % (
+            self.dispositivos, self.ultimo, resumen, self.vivo, foco,
+            self.java_n, self.java_ultima, self.java_estado)
 
     def anotar(self, texto):
         self.ultimo = texto
