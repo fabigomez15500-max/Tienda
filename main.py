@@ -1137,19 +1137,75 @@ class ControlRemoto:
                 Window.bind(**{evento: fn})
             except Exception:
                 pass
+        self.cuenta = {}
+        self.ultimo = "esperando una tecla..."
+        self.dispositivos = ""
+        self.t_texto = 0
         if DEPURAR_TV:
             self.etiqueta = Label(
-                text="Control remoto: esperando una tecla...",
-                font_size=sp(14), color=(1, 1, 0.4, 1), size_hint=(None, None),
-                size=(dp(420), dp(26)), pos=(dp(8), dp(6)),
-                halign="left", valign="middle")
+                text="", font_size=sp(12), color=(1, 1, 0.4, 1),
+                size_hint=(None, None),
+                size=(max(dp(200), min(dp(460), Window.width - dp(16))), dp(76)),
+                pos=(dp(8), dp(6)), halign="left", valign="bottom")
             self.etiqueta.bind(size=lambda w, v: setattr(w, "text_size", v))
             Clock.schedule_once(lambda dt: Window.add_widget(self.etiqueta), 0)
+            self.dispositivos = self.leer_dispositivos()
+            self.refrescar()
+            # Contadores de todo lo que llega (se enganchan al final, así corren primero)
+            for evento in ("on_key_down", "on_key_up", "on_keyboard", "on_textinput",
+                           "on_joy_axis", "on_joy_ball", "on_joy_hat",
+                           "on_joy_button_down", "on_joy_button_up",
+                           "on_touch_down", "on_touch_move", "on_motion"):
+                try:
+                    Window.bind(**{evento: self._contador(evento)})
+                except Exception:
+                    pass
         Clock.schedule_interval(self.dibujar, 1 / 30.0)
 
+    # ----- depuración en pantalla -----
+    def leer_dispositivos(self):
+        """Nombres de las entradas que ve Android (control, teclado, mouse...)."""
+        try:
+            from jnius import autoclass
+            ID = autoclass("android.view.InputDevice")
+            res = []
+            for i in ID.getDeviceIds():
+                d = ID.getDevice(i)
+                if d is not None:
+                    res.append("%s=%s" % (d.getName(), hex(d.getSources())))
+            return ", ".join(res) or "ninguna"
+        except Exception:
+            return "no disponible"
+
+    def _contador(self, evento):
+        def f(*a):
+            self.cuenta[evento] = self.cuenta.get(evento, 0) + 1
+            self.refrescar()
+            return None
+        return f
+
+    def refrescar(self, forzar=False):
+        if self.etiqueta is None:
+            return
+        ahora = time.time()
+        if not forzar and ahora - self.t_texto < 0.1:
+            return
+        self.t_texto = ahora
+        c = self.cuenta
+
+        def n(*claves):
+            return sum(c.get(k, 0) for k in claves)
+        resumen = "teclas %d | joy %d | toque %d | mov %d" % (
+            n("on_key_down", "on_key_up", "on_keyboard"),
+            n("on_joy_axis", "on_joy_ball", "on_joy_hat",
+              "on_joy_button_down", "on_joy_button_up"),
+            n("on_touch_down"), n("on_motion", "on_touch_move"))
+        self.etiqueta.text = "Entradas: %s\n%s\n%s" % (
+            self.dispositivos, self.ultimo, resumen)
+
     def anotar(self, texto):
-        if self.etiqueta is not None:
-            self.etiqueta.text = texto
+        self.ultimo = texto
+        self.refrescar(True)
 
     def al_tocar(self, *_):
         self.visible = False
